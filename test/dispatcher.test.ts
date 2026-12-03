@@ -808,6 +808,13 @@ describe("dispatcher: disk space", () => {
 });
 
 describe("dispatcher: sessions", () => {
+  it("runs sessions at a low priority unless the order sets another", async () => {
+    const byDefault = await started(tempOrder(orderText(task("ch1"))));
+    expect(byDefault.host.lastOpen().request.niceness).toBe(10);
+    const set = await started(tempOrder(orderText(task("ch1"), "settings:\n  niceness: 0\n")));
+    expect(set.host.lastOpen().request.niceness).toBe(0);
+  });
+
   it("passes the disallowed tools and writes a transcript per session", async () => {
     const file = tempOrder(orderText(task("ch1"), "settings:\n  disallowedTools: [WebSearch]\n"));
     const h = await started(file);

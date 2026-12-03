@@ -24,6 +24,7 @@ import {
   CLAUDE_BATCH_PLUGIN,
   DeciderReply,
   DEFAULT_MIN_FREE_MB,
+  DEFAULT_NICENESS,
   DEFAULT_MINUTES,
   type Minutes,
   type ModelSpec,
@@ -239,6 +240,7 @@ export class Dispatcher {
   private pool = 1;
   private minutes: Minutes = DEFAULT_MINUTES;
   private disallowedTools: readonly string[] = DEFAULT_DISALLOWED_TOOLS;
+  private niceness = DEFAULT_NICENESS;
   private notifiers: Notifier[] = [];
   private readonly notices: Promise<void>[] = [];
 
@@ -497,6 +499,7 @@ export class Dispatcher {
     this.pool = this.options.pool ?? this.order.settings?.pool ?? 1;
     this.minutes = minutesOf(this.order.settings);
     this.disallowedTools = this.order.settings?.disallowedTools ?? DEFAULT_DISALLOWED_TOOLS;
+    this.niceness = this.order.settings?.niceness ?? DEFAULT_NICENESS;
     this.notifiers = this.options.notifiers?.(this.order) ?? [];
   }
 
@@ -1454,6 +1457,7 @@ export class Dispatcher {
       prompt,
       schema,
       disallowedTools: this.disallowedTools,
+      niceness: this.niceness,
       transcript,
       onUsage: (window) => {
         this.guard(() => {

@@ -4,6 +4,7 @@
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { writeFileSync } from "node:fs";
+import { setPriority } from "node:os";
 import {
   query,
   type SDKMessage,
@@ -95,7 +96,8 @@ export function claudeHost(options: ClaudeHostOptions = {}): SessionHost {
           disallowedTools: [...request.disallowedTools],
           outputFormat: { type: "json_schema", schema: request.schema },
           env: sessionEnv(baseEnv, options.useApiKey === true),
-          spawnClaudeCodeProcess: (spawnOptions) => spawnSession(spawnOptions, log),
+          spawnClaudeCodeProcess: (spawnOptions) =>
+            spawnSession(spawnOptions, log, request.niceness),
         },
       });
       void stream.accountInfo().then(
@@ -171,7 +173,11 @@ export function claudeHost(options: ClaudeHostOptions = {}): SessionHost {
 }
 
 /** Start Claude Code with its stderr in the transcript and, on Linux, an easier target for OOM. */
-function spawnSession(options: SpawnOptions, log: (line: string) => void): SpawnedProcess {
+function spawnSession(
+  options: SpawnOptions,
+  log: (line: string) => void,
+  niceness: number,
+): SpawnedProcess {
   const child = spawn(options.command, options.args, {
     cwd: options.cwd,
     env: options.env,
@@ -187,6 +193,16 @@ function spawnSession(options: SpawnOptions, log: (line: string) => void): Spawn
       writeFileSync(`/proc/${String(child.pid)}/oom_score_adj`, String(SESSION_OOM_SCORE));
     } catch {
       // Not fatal: the session only loses its place in the OOM queue.
+    }
+  }
+  if (child.pid !== undefined && niceness !== 0) {
+    // Everything the session starts later (its shell, the tools it runs) inherits the priority.
+    try {
+      setPriority(child.pid, niceness);
+    } catch (error) {
+      log(
+        `niceness ${String(niceness)} not applied: ${error instanceof Error ? error.message : "unknown error"}`,
+      );
     }
   }
   return child;

@@ -89,6 +89,7 @@ function answered(fetcher: OpenAIFetch, schema: Record<string, unknown>, clock?:
     prompt: PROMPT,
     schema,
     disallowedTools: [],
+    niceness: 0,
     transcript: (line) => {
       lines.push(line);
     },
@@ -434,6 +435,7 @@ function bare(schema: Record<string, unknown>): SessionRequest {
     prompt: PROMPT,
     schema,
     disallowedTools: [],
+    niceness: 0,
     transcript: () => undefined,
   };
 }

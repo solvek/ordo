@@ -57,6 +57,8 @@ export interface SessionRequest {
   prompt: string;
   schema: Record<string, unknown>;
   disallowedTools: readonly string[];
+  /** `nice` value for the session process, which its child processes inherit. 0 is normal. */
+  niceness: number;
   /** One line of the session transcript, without a timestamp. */
   transcript: (line: string) => void;
   /** Usage windows the host learns about while the session runs. */

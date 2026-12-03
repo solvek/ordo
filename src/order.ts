@@ -108,6 +108,11 @@ const SettingsFile = z.strictObject({
   pool: z.number().int().min(1).optional(),
   /** Free megabytes needed where session transcripts are written; 0 turns the check off. */
   minFreeMB: z.number().min(0).optional(),
+  /**
+   * Scheduling priority of a session and of everything it starts (`nice`: 0 is normal, 19 the
+   * lowest). Lets the machine's other work, a web site say, keep its share of the CPU.
+   */
+  niceness: z.number().int().min(0).max(19).optional(),
   minutes: Minutes.optional(),
   notify: z.array(NotifierConfig).optional(),
   disallowedTools: z.array(z.string().min(1)).optional(),
@@ -637,6 +642,9 @@ export const DEFAULT_MINUTES: Minutes = {
 };
 
 export const DEFAULT_MIN_FREE_MB = 1024;
+
+/** Sessions run at a low priority unless the order says otherwise. */
+export const DEFAULT_NICENESS = 10;
 
 export function minutesOf(settings: SettingsFile | undefined): Minutes {
   const given = settings?.minutes ?? {};
