@@ -226,7 +226,9 @@ export interface Harness {
   dispatcher: Dispatcher;
 }
 
-export function harness(file: string, extra: Partial<DispatcherOptions> = {}): Harness {
+/** Extra hosts are added next to `test`, which is the harness's own. */
+export function harness(file: string, options: Partial<DispatcherOptions> = {}): Harness {
+  const { hosts, ...extra } = options;
   const host = new ScriptedHost();
   const clock = new ManualClock();
   const log = new MemoryLog();
@@ -235,7 +237,7 @@ export function harness(file: string, extra: Partial<DispatcherOptions> = {}): H
   const dispatcher = new Dispatcher({
     file,
     cwd: tempDir(),
-    hosts: { test: host },
+    hosts: { test: host, ...hosts },
     clock,
     log,
     notifiers: () => [notifier],
@@ -259,4 +261,14 @@ export async function started(
 
 export function done(summary = "Translated.", extra: Record<string, unknown> = {}): unknown {
   return { outcome: "done", summary, proposal: "", ...extra };
+}
+
+/** Let async work settle until `check` holds, or fail. File reads take more than one flush. */
+export async function until(check: () => boolean, what = "the condition"): Promise<void> {
+  for (let i = 0; i < 200; i += 1) {
+    if (check()) return;
+    await flush();
+    await new Promise((resolve) => setTimeout(resolve, 1));
+  }
+  throw new Error(`timed out waiting for ${what}`);
 }

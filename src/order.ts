@@ -57,6 +57,51 @@ const Minutes = z.strictObject({
 });
 
 const NotifierConfig = z.looseObject({ plugin: z.string().min(1) });
+
+/** A model plugin or resource name in `settings.limits`, and in a task's `resources`. */
+const LimitName = z
+  .string()
+  .regex(
+    /^[\p{L}\p{N}][\p{L}\p{N}._-]*$/u,
+    "use letters, digits, '.', '_' and '-', starting with a letter or digit",
+  );
+
+/** The model plugin of tasks that run as Message Batches instead of sessions. */
+export const CLAUDE_BATCH_PLUGIN = "claude-batch";
+/** The environment variable the Message Batches key is read from by default. */
+export const DEFAULT_BATCH_KEY_ENV = "ORDO_ANTHROPIC_KEY";
+
+/** Standard (not batch) prices of a model, dollars per million tokens. */
+const ModelPrice = z.strictObject({
+  input: z.number().min(0),
+  output: z.number().min(0),
+  /** Cache reads; one tenth of `input` when missing. */
+  cacheRead: z.number().min(0).optional(),
+  /** Cache writes with the five-minute lifetime; 1.25 × `input` when missing. */
+  cacheWrite: z.number().min(0).optional(),
+});
+export type ModelPrice = z.infer<typeof ModelPrice>;
+
+const BatchSettings = z.strictObject({
+  /** The environment variable with the API key. Not ANTHROPIC_API_KEY: sessions would bill it. */
+  keyEnv: z
+    .string()
+    .regex(/^[A-Za-z_][A-Za-z0-9_]*$/, "an environment variable name")
+    .refine((name) => name !== "ANTHROPIC_API_KEY", {
+      message:
+        "ANTHROPIC_API_KEY would also switch Claude Code sessions to API billing; use another name, such as ORDO_ANTHROPIC_KEY",
+    })
+    .optional(),
+  /** The owner is told once when a batch task has waited this long. */
+  warnMinutes: z.number().positive().optional(),
+  /** The longest pause between two looks at a batch. */
+  pollMinutes: z.number().positive().optional(),
+  /** Requests are sent in batches of at most this many megabytes. */
+  maxMB: z.number().positive().max(256).optional(),
+  /** Standard prices by model name, over the built-in ones. The batch price is half. */
+  prices: z.record(z.string().min(1), ModelPrice).optional(),
+});
+export type BatchSettings = z.infer<typeof BatchSettings>;
 export type NotifierConfig = z.infer<typeof NotifierConfig>;
 
 const SettingsFile = z.strictObject({
@@ -66,6 +111,13 @@ const SettingsFile = z.strictObject({
   minutes: Minutes.optional(),
   notify: z.array(NotifierConfig).optional(),
   disallowedTools: z.array(z.string().min(1)).optional(),
+  /**
+   * How many running tasks may hold a model plugin or a resource at once. A task holds its
+   * model's plugin and every name in its `resources`; the planner and the decider hold their
+   * plugin. A name without a limit is not limited.
+   */
+  limits: z.record(LimitName, z.number().int().min(1)).optional(),
+  batch: BatchSettings.optional(),
 });
 export type SettingsFile = z.infer<typeof SettingsFile>;
 
@@ -81,6 +133,15 @@ const Report = z.strictObject({
   minutes: z.number().optional(),
   turns: z.number().int().optional(),
   costUsd: z.number().optional(),
+  /** Tokens, when the plugin reports them (batch tasks). */
+  tokens: z
+    .strictObject({
+      input: z.number().int(),
+      output: z.number().int(),
+      cacheRead: z.number().int(),
+      cacheWrite: z.number().int(),
+    })
+    .optional(),
 });
 export type TaskReport = z.infer<typeof Report>;
 
@@ -92,11 +153,47 @@ const TaskId = z
     "use letters, digits, '.', '_' and '-', starting with a letter or digit",
   );
 
+/** One Message Batch sent for a task: its id, and which request lines it holds. */
+const SubmittedBatch = z.strictObject({
+  id: z.string().min(1),
+  /** Index of its first line among the request lines of the requests file. */
+  first: z.number().int().min(0),
+  count: z.number().int().min(1),
+  at: z.string().min(1),
+});
+export type SubmittedBatch = z.infer<typeof SubmittedBatch>;
+
+/** What a batch task sends and where the results go. Paths are relative to the order file. */
+const batchShape = {
+  requests: z
+    .string()
+    .min(1)
+    .describe(
+      "JSONL file, one Message Batches request {custom_id, params} per line; relative to the order file or absolute.",
+    ),
+  results: z
+    .string()
+    .min(1)
+    .describe(
+      "JSONL file the results are written to, one {custom_id, result} per line; relative to the order file or absolute.",
+    ),
+};
+const TaskBatch = z.strictObject({
+  ...batchShape,
+  /** Written by the dispatcher: the batches sent so far, so a restart waits instead of resending. */
+  submitted: z.array(SubmittedBatch).optional(),
+});
+export type TaskBatch = z.infer<typeof TaskBatch>;
+
 const taskShape = {
   id: TaskId,
   title: z.string().min(1),
   model: ModelSpec,
   after: z.array(z.string().min(1)).optional(),
+  /** Names in `settings.limits` this task holds while it runs, besides its model plugin. */
+  resources: z.array(LimitName).optional(),
+  /** Only for the claude-batch plugin. */
+  batch: TaskBatch.optional(),
   prompt: z.string().min(1),
   status: Status.default("pending"),
   report: Report.optional(),
@@ -193,6 +290,16 @@ const TaskDraft = z.strictObject({
     .array(z.string().min(1))
     .optional()
     .describe("Ids of tasks that must be done before this one."),
+  resources: z
+    .array(z.string().min(1))
+    .optional()
+    .describe(
+      "Names from the order's limits this task holds while it runs, so tasks that must not overlap do not. Omit when none.",
+    ),
+  batch: z
+    .strictObject(batchShape)
+    .optional()
+    .describe("Only for the claude-batch plugin: the requests file to send and the results file."),
   prompt: z.string().min(1),
 });
 export type TaskDraft = z.infer<typeof TaskDraft>;
@@ -396,6 +503,7 @@ export function orderProblems(order: Order): string[] {
   for (const item of order.replan ?? []) {
     if (!ids.has(item.task)) problems.push(`replan: no task ${item.task}`);
   }
+  problems.push(...batchProblems(order), ...resourceProblems(order));
   const minutes = minutesOf(order.settings);
   if (!(
     minutes.remind < minutes.wrap &&
@@ -405,6 +513,79 @@ export function orderProblems(order: Order): string[] {
     problems.push("settings.minutes: need remind < wrap < finish < stop");
   }
   return problems;
+}
+
+/** A claude-batch task names its files; no other task does, and no session runs as claude-batch. */
+function batchProblems(order: Order): string[] {
+  const problems: string[] = [];
+  const roles: [string, ModelSpec | undefined][] = [
+    ["planner", order.planner],
+    ["plannerFallback", order.plannerFallback],
+    ["decider", order.decider],
+  ];
+  for (const [role, spec] of roles) {
+    if (spec?.plugin === CLAUDE_BATCH_PLUGIN) {
+      problems.push(`${role}.plugin: ${CLAUDE_BATCH_PLUGIN} runs no session; it is only for tasks`);
+    }
+  }
+  for (const task of order.tasks) {
+    const isBatch = task.model.plugin === CLAUDE_BATCH_PLUGIN;
+    if (isBatch && task.batch === undefined) {
+      problems.push(
+        `tasks.${task.id}.batch: a ${CLAUDE_BATCH_PLUGIN} task names its requests and results files`,
+      );
+    } else if (!isBatch && task.batch !== undefined) {
+      problems.push(`tasks.${task.id}.batch: only for the ${CLAUDE_BATCH_PLUGIN} plugin`);
+    } else if (task.batch !== undefined && task.batch.requests === task.batch.results) {
+      problems.push(`tasks.${task.id}.batch: requests and results are the same file`);
+    }
+  }
+  return problems;
+}
+
+/** A task that has not run yet may hold only names the order limits: anything else is a typo. */
+function resourceProblems(order: Order): string[] {
+  const limits = order.settings?.limits ?? {};
+  const problems: string[] = [];
+  for (const task of order.tasks) {
+    if (isFinished(task)) continue;
+    for (const name of task.resources ?? []) {
+      if (limits[name] === undefined) {
+        problems.push(`tasks.${task.id}.resources: ${name} has no limit in settings.limits`);
+      }
+    }
+  }
+  return problems;
+}
+
+/**
+ * What a running task holds against `settings.limits`: its model plugin and its resources.
+ * A name the limits do not list is held too; it just never runs out.
+ */
+export function taskClaims(task: Pick<Task, "model" | "resources">): string[] {
+  return [...new Set([task.model.plugin, ...(task.resources ?? [])])];
+}
+
+/** How many running tasks hold each name. */
+export function heldClaims(order: Order): Map<string, number> {
+  const held = new Map<string, number>();
+  for (const task of order.tasks) {
+    if (task.status !== "running") continue;
+    for (const name of taskClaims(task)) held.set(name, (held.get(name) ?? 0) + 1);
+  }
+  return held;
+}
+
+/** Whether names can be taken now, given what is held: every limited name has room. */
+export function claimsFit(
+  names: readonly string[],
+  held: ReadonlyMap<string, number>,
+  limits: Readonly<Record<string, number>> | undefined,
+): boolean {
+  return names.every((name) => {
+    const limit = limits?.[name];
+    return limit === undefined || (held.get(name) ?? 0) < limit;
+  });
 }
 
 function findCycle(tasks: readonly Task[]): string[] | null {
@@ -634,6 +815,8 @@ function taskFromDraft(draft: TaskDraft): Task {
     status: "pending",
   };
   if (draft.after !== undefined && draft.after.length > 0) task.after = draft.after;
+  if (draft.resources !== undefined && draft.resources.length > 0) task.resources = draft.resources;
+  if (draft.batch !== undefined) task.batch = { ...draft.batch };
   return task;
 }
 
@@ -834,6 +1017,9 @@ export function continueTask(order: Order, id: string): { order: Order; id: stri
     status: "pending",
   };
   if (old.after !== undefined) task.after = old.after;
+  if (old.resources !== undefined) task.resources = old.resources;
+  if (old.batch !== undefined)
+    task.batch = { requests: old.batch.requests, results: old.batch.results };
   const tasks = order.tasks.map((item) =>
     item.status === "pending" && item.after?.includes(id) === true
       ? { ...item, after: item.after.map((dep) => (dep === id ? next : dep)) }
@@ -854,12 +1040,17 @@ export function afterInterrupt(order: Order, id: string): Order {
   return withReplan(order, { reason, task: id, text: task?.report?.proposal ?? "" });
 }
 
+export function isBatchTask(task: Task): boolean {
+  return task.model.plugin === CLAUDE_BATCH_PLUGIN;
+}
+
 /**
  * A dispatcher that vanished left tasks `running`. They become `interrupted` and go on as
- * continuations.
+ * continuations. A batch task stays running: its batches go on without the dispatcher, and the
+ * next dispatcher waits for them.
  */
 export function recoverOrder(order: Order): Order | null {
-  const running = order.tasks.filter((task) => task.status === "running");
+  const running = order.tasks.filter((task) => task.status === "running" && !isBatchTask(task));
   if (running.length === 0) return null;
   let next: Order = order;
   for (const task of running) {

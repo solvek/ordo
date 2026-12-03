@@ -5,6 +5,7 @@ import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, openSync, readFileSync, statSync } from "node:fs";
 import { resolve } from "node:path";
 import { parseArgs } from "node:util";
+import { batchApiFromEnv, batchEnvProblems } from "./batch.ts";
 import { claudeHost } from "./claude.ts";
 import { openaiEnvProblems, openaiHost } from "./openai.ts";
 import { registrations, register, sendControl, serveControl, statusFromReply } from "./control.ts";
@@ -12,7 +13,14 @@ import { Dispatcher, type RunResult } from "./dispatcher.ts";
 import { acquireLock, lockHolder, orderPaths } from "./files.ts";
 import { createLogger, parseLevel, prettyLine } from "./logger.ts";
 import { createNotifiers, telegramChats } from "./notify.ts";
-import { OrderError, answerQuestion, orderPlugins, orderWarnings, textHash } from "./order.ts";
+import {
+  CLAUDE_BATCH_PLUGIN,
+  OrderError,
+  answerQuestion,
+  orderPlugins,
+  orderWarnings,
+  textHash,
+} from "./order.ts";
 import { type SessionHost } from "./session.ts";
 import { type StatusReport, fileStatus, formatStatus } from "./status.ts";
 import { liveHashNow, readStored, splitOrder, writeSingle, writeStored } from "./store.ts";
@@ -38,12 +46,13 @@ when exactly one dispatcher is running: the command uses that order. With none o
 several running, name the file. start and run always take it.
 
 Environment: ORDO_POOL, ORDO_LOG_LEVEL (console, default warn), ORDO_FILE_LOG_LEVEL
-(default info), OPENAI_API_KEY when an order uses the openai plugin, and what the
-notifiers of the order need. A .env file in the current directory is read first.`;
+(default info), OPENAI_API_KEY when an order uses the openai plugin,
+ORDO_ANTHROPIC_KEY (or settings.batch.keyEnv) when it uses claude-batch, and what
+the notifiers of the order need. A .env file in the current directory is read first.`;
 
 const CLAUDE_PLUGIN = "claude-code";
 const OPENAI_PLUGIN = "openai";
-const KNOWN_PLUGINS = [CLAUDE_PLUGIN, OPENAI_PLUGIN];
+const KNOWN_PLUGINS = [CLAUDE_PLUGIN, OPENAI_PLUGIN, CLAUDE_BATCH_PLUGIN];
 
 async function main(argv: string[]): Promise<number> {
   const { values, positionals } = parseArgs({
@@ -133,6 +142,7 @@ async function run(
     file,
     cwd: process.cwd(),
     hosts: hostsOf(useApiKey),
+    batchApi: batchApiFromEnv(process.env),
     log: logger.log,
     notifiers: (order) => createNotifiers(order.settings?.notify ?? [], { env: process.env }),
     ...(pool === undefined ? {} : { pool }),
@@ -381,6 +391,9 @@ async function check(file: string): Promise<number> {
     }
   }
   if (plugins.has(OPENAI_PLUGIN)) problems.push(...openaiEnvProblems(process.env));
+  if (plugins.has(CLAUDE_BATCH_PLUGIN)) {
+    problems.push(...batchEnvProblems(process.env, order.settings?.batch));
+  }
   try {
     createNotifiers(order.settings?.notify ?? [], { env: process.env });
   } catch (error: unknown) {

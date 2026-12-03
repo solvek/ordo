@@ -1,4 +1,15 @@
 // Ordo as a library: the dispatcher, the order format, the session and notifier interfaces.
+export {
+  type AnthropicBatchOptions,
+  type BatchApi,
+  BatchApiError,
+  type BatchInfo,
+  type BatchRequestLine,
+  STANDARD_PRICES,
+  anthropicBatchApi,
+  batchApiFromEnv,
+  batchEnvProblems,
+} from "./batch.ts";
 export { claudeHost, type ClaudeHostOptions } from "./claude.ts";
 export {
   openaiEnvProblems,

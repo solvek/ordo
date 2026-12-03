@@ -1,6 +1,7 @@
 // Texts the dispatcher sends into sessions. Sessions never edit the order file.
 import { stringify } from "yaml";
 import {
+  CLAUDE_BATCH_PLUGIN,
   type Minutes,
   type ModelSpec,
   type Order,
@@ -56,6 +57,10 @@ function taskBlock(task: Task, withPrompt: boolean): string {
     `  model: {plugin: ${task.model.plugin}, name: ${task.model.name}${task.model.effort === undefined ? "" : `, effort: ${task.model.effort}`}}`,
   ];
   if (task.after !== undefined) lines.push(`  after: [${task.after.join(", ")}]`);
+  if (task.resources !== undefined) lines.push(`  resources: [${task.resources.join(", ")}]`);
+  if (task.batch !== undefined) {
+    lines.push(`  batch: {requests: ${task.batch.requests}, results: ${task.batch.results}}`);
+  }
   if (withPrompt) lines.push(`  prompt: ${task.prompt.trim().replaceAll("\n", "\n    ")}`);
   return lines.join("\n");
 }
@@ -214,6 +219,8 @@ export function plannerPrompt(input: PlannerPromptInput): string {
       ? `Up to ${String(input.pool)} tasks run at the same time in the same directory: tasks that write the same files must be ordered with after.`
       : "Tasks run one at a time, in backlog order.",
     "",
+    ...limitLines(order),
+    ...batchLines(order),
     "Each task names its model as {plugin, name, effort}. Models the order uses so far:",
     models === "" ? "(none)" : models,
     sameModel(input.runAs, order.planner)
@@ -246,6 +253,30 @@ export function plannerPrompt(input: PlannerPromptInput): string {
     backlog.length === 0 ? "(empty)" : backlog.map((task) => taskBlock(task, true)).join("\n"),
   ];
   return lines.join("\n");
+}
+
+/** What the planner needs to know about `settings.limits`; nothing when the order has none. */
+function limitLines(order: Order): string[] {
+  const limits = Object.entries(order.settings?.limits ?? {});
+  if (limits.length === 0) return [];
+  return [
+    `Limits: at most this many running tasks hold a name at once: ${limits.map(([name, count]) => `${name} ${String(count)}`).join(", ")}.`,
+    "A task holds its model plugin, and every name it lists in resources. A task waits while a name it needs is used up; tasks after it in the backlog may start meanwhile.",
+    "Give a task resources for work that must not overlap with other tasks or that uses much memory, using only the names above. Omit resources when none apply.",
+    "",
+  ];
+}
+
+/** How batch tasks work; only when the order has one or sets settings.batch. */
+function batchLines(order: Order): string[] {
+  const uses =
+    order.settings?.batch !== undefined ||
+    order.tasks.some((task) => task.model.plugin === CLAUDE_BATCH_PLUGIN);
+  if (!uses) return [];
+  return [
+    `A task with plugin ${CLAUDE_BATCH_PLUGIN} runs no session. It sends batch.requests (a JSONL file, one Message Batches request {custom_id, params} per line, written by an earlier task) as Message Batches at half price, waits for them, and writes every result to batch.results (one {custom_id, result} per line). Its name is the model used when a request names none; its prompt only says what the batch is for. It is done when at least one request succeeded and failed when none did. A later task with a session reads the results file and acts on it; make it wait on the batch task with after.`,
+    "",
+  ];
 }
 
 /** Opening message of a decider session. */

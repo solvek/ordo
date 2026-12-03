@@ -30,14 +30,23 @@ settings: # optional, every key optional
   notify:
     - plugin: telegram
   disallowedTools: [AskUserQuestion, CronCreate]
+  limits: { claude-code: 2, images: 1 } # optional: see Limits
+  batch: { keyEnv: ORDO_ANTHROPIC_KEY, warnMinutes: 180 } # optional: see Batch tasks
 state: {} # free mapping; `{}` when empty
 tasks:
   - id: plan
     title: Plan the translation
     model: { plugin: claude-code, name: claude-sonnet-5-5, effort: high }
     after: [] # optional: ids that must be done first
+    resources: [images] # optional: names from settings.limits this task holds
     prompt: |
       What to do and what to hand in.
+  - id: draft-ch1
+    title: Draft chapter 1 through the Message Batches API
+    model: { plugin: claude-batch, name: claude-opus-5-5 }
+    after: [plan]
+    batch: { requests: work/ch1.requests.jsonl, results: work/ch1.results.jsonl }
+    prompt: Drafts of chapter 1; a later task checks them.
 ```
 
 ## What each session reads
@@ -54,7 +63,7 @@ The context and the state go into every prompt. Keep them short; put bulky data 
 
 Every task, the planner and the decider name their model as `{plugin, name, effort}`:
 
-- `plugin`: the model plugin. `claude-code` is a Claude Code session through the Agent SDK, with its tools. `openai` is the OpenAI Responses API, with no tools: the session only sees the messages and returns the schema. It needs `OPENAI_API_KEY` in the environment (`OPENAI_BASE_URL` overrides the host).
+- `plugin`: the model plugin. `claude-code` is a Claude Code session through the Agent SDK, with its tools. `openai` is the OpenAI Responses API, with no tools: the session only sees the messages and returns the schema. It needs `OPENAI_API_KEY` in the environment (`OPENAI_BASE_URL` overrides the host). `claude-batch` runs no session: see [Batch tasks](#batch-tasks). The planner, its fallback and the decider cannot use it.
 - `name`: the model name the plugin understands, such as `claude-sonnet-5-5` or the id the OpenAI API lists.
 - `effort`: optional, `low`, `medium`, `high`, `xhigh` or `max`. For `openai` this is sent as `reasoning.effort`.
 
@@ -64,33 +73,65 @@ The planner names the model of each task it adds. Its prompt lists the models th
 
 ## Settings
 
-| Key                  | Default   | Meaning                                                                                                                                                                                                                                                    |
-| -------------------- | --------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `pool`               | 1         | Tasks that run at once. `--pool` and `ORDO_POOL` override it.                                                                                                                                                                                              |
-| `minFreeMB`          | 1024      | Free space needed where session transcripts are written before a session starts. Below it no session starts (mode `waiting-disk`), the owner is notified, and the dispatcher looks again every 5 minutes; running sessions go on. `0` turns the check off. |
-| `minutes.tick`       | 10        | The worker is told "minute N of `stop`, keep working" this often, until `wrap`.                                                                                                                                                                            |
-| `minutes.remind`     | 30        | First reminder: estimate what is left. Does not interrupt the current tool call.                                                                                                                                                                           |
-| `minutes.wrap`       | 45        | Finish the current unit of work and hand in.                                                                                                                                                                                                               |
-| `minutes.finish`     | 50        | Hand in at once.                                                                                                                                                                                                                                           |
-| `minutes.stop`       | 55        | The session is closed; the task becomes `interrupted` (see Continuations).                                                                                                                                                                                 |
-| `minutes.replan`     | 10        | Time of a planner or decider session.                                                                                                                                                                                                                      |
-| `minutes.limitRetry` | 30        | Wait after a usage limit with no known reset time; how long the planner fallback plans.                                                                                                                                                                    |
-| `notify`             | none      | Notifiers; see the README. Secrets come from the environment.                                                                                                                                                                                              |
-| `disallowedTools`    | see below | Tools sessions may not use. Replaces the default list.                                                                                                                                                                                                     |
+| Key                  | Default              | Meaning                                                                                                                                                                                                                                                    |
+| -------------------- | -------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `pool`               | 1                    | Tasks that run at once. `--pool` and `ORDO_POOL` override it.                                                                                                                                                                                              |
+| `minFreeMB`          | 1024                 | Free space needed where session transcripts are written before a session starts. Below it no session starts (mode `waiting-disk`), the owner is notified, and the dispatcher looks again every 5 minutes; running sessions go on. `0` turns the check off. |
+| `minutes.tick`       | 10                   | The worker is told "minute N of `stop`, keep working" this often, until `wrap`.                                                                                                                                                                            |
+| `minutes.remind`     | 30                   | First reminder: estimate what is left. Does not interrupt the current tool call.                                                                                                                                                                           |
+| `minutes.wrap`       | 45                   | Finish the current unit of work and hand in.                                                                                                                                                                                                               |
+| `minutes.finish`     | 50                   | Hand in at once.                                                                                                                                                                                                                                           |
+| `minutes.stop`       | 55                   | The session is closed; the task becomes `interrupted` (see Continuations).                                                                                                                                                                                 |
+| `minutes.replan`     | 10                   | Time of a planner or decider session.                                                                                                                                                                                                                      |
+| `minutes.limitRetry` | 30                   | Wait after a usage limit with no known reset time; how long the planner fallback plans.                                                                                                                                                                    |
+| `notify`             | none                 | Notifiers; see the README. Secrets come from the environment.                                                                                                                                                                                              |
+| `disallowedTools`    | see below            | Tools sessions may not use. Replaces the default list.                                                                                                                                                                                                     |
+| `limits`             | none                 | How many running tasks may hold a model plugin or a resource at once. See [Limits](#limits).                                                                                                                                                               |
+| `batch.keyEnv`       | `ORDO_ANTHROPIC_KEY` | The environment variable with the Anthropic API key for `claude-batch` tasks. `ANTHROPIC_API_KEY` is refused.                                                                                                                                              |
+| `batch.warnMinutes`  | 180                  | The owner is notified once when a batch task has waited this long.                                                                                                                                                                                         |
+| `batch.pollMinutes`  | 10                   | The longest pause between two looks at a batch.                                                                                                                                                                                                            |
+| `batch.maxMB`        | 100                  | Requests go out in batches of at most this many megabytes (the API takes 256).                                                                                                                                                                             |
+| `batch.prices`       | built in             | Standard prices by model, dollars per million tokens: `{input, output, cacheRead?, cacheWrite?}`. Adds models to the built-in table or overrides it. A batch costs half.                                                                                   |
 
 `remind < wrap < finish < stop` is required. The dispatcher owns time: the worker is told not to read the clock or judge time by its number of turns, and it stops for time only when one of these reminders arrives. So do not set time limits in the context or in a task ("no more than 45 minutes", "after minute 40 start nothing new"): a worker told so guesses the time and hands in early. Say what to finish when a reminder arrives instead. `ordo check` warns about a number with a unit of time (English or Ukrainian) in the context or an open task, and about a state larger than 10 KB. The default `disallowedTools` are `AskUserQuestion`, `EnterPlanMode`, `ExitPlanMode`, `CronCreate`, `CronDelete`, `CronList`, `ScheduleWakeup`, `RemoteTrigger`, `PushNotification`, `Monitor`, `EnterWorktree`, `ExitWorktree`.
 
+## Limits
+
+`settings.pool` caps how many tasks run at once. `settings.limits` caps them by what they hold:
+
+```yaml
+settings:
+  pool: 5
+  limits:
+    claude-code: 2 # at most two Claude Code sessions at once
+    images: 1 # one task at a time that works on images
+    store: 1 # loads into one store never overlap
+tasks:
+  - id: crop-ch1
+    model: { plugin: claude-code, name: claude-sonnet-5-5 }
+    resources: [images]
+    # ...
+```
+
+- A running task holds its model plugin and every name in its `resources`. A key of `limits` is a model plugin or a resource name; a name without a limit is not limited.
+- The planner and the decider hold their plugin too. A replan waits for a free slot of its plugin, and no task starts while a replan is owed.
+- A runnable task whose plugin or resource is used up waits; tasks after it in the backlog start meanwhile, if what they hold is free. `pool` still applies to all tasks together, batch tasks included.
+- A pending or running task may list only names that `limits` has; anything else is refused as a typo. The planner sees the limits and gives the tasks it adds `resources`.
+- An order without `limits` and `resources` runs as before.
+
 ## Tasks
 
-| Field    | Meaning                                                                                                                                                                                                                                                                     |
-| -------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `id`     | Unique; letters, digits, `.`, `_` and `-`, starting with a letter or digit (it names the archive file). A replanned task gets a new id; ids of tasks that ran are never reused.                                                                                             |
-| `title`  | One line.                                                                                                                                                                                                                                                                   |
-| `model`  | See Models.                                                                                                                                                                                                                                                                 |
-| `after`  | Ids that must be `done` before this task starts. Without it a task may start as soon as a worker is free. Tasks start in file order. A pending task may name only tasks that are `done`, `pending` or `running`. `failed`, `blocked` and `interrupted` never become `done`. |
-| `prompt` | The task. Say where results go and what the report should contain.                                                                                                                                                                                                          |
-| `status` | Written by the dispatcher; `pending` when missing.                                                                                                                                                                                                                          |
-| `report` | Written by the dispatcher.                                                                                                                                                                                                                                                  |
+| Field       | Meaning                                                                                                                                                                                                                                                                     |
+| ----------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `id`        | Unique; letters, digits, `.`, `_` and `-`, starting with a letter or digit (it names the archive file). A replanned task gets a new id; ids of tasks that ran are never reused.                                                                                             |
+| `title`     | One line.                                                                                                                                                                                                                                                                   |
+| `model`     | See Models.                                                                                                                                                                                                                                                                 |
+| `after`     | Ids that must be `done` before this task starts. Without it a task may start as soon as a worker is free. Tasks start in file order. A pending task may name only tasks that are `done`, `pending` or `running`. `failed`, `blocked` and `interrupted` never become `done`. |
+| `resources` | Optional names from `settings.limits` this task holds while it runs, besides its model plugin. See [Limits](#limits).                                                                                                                                                       |
+| `batch`     | Only for `claude-batch`: `{requests, results}`, paths relative to the order file or absolute. The dispatcher adds `submitted`. See [Batch tasks](#batch-tasks).                                                                                                             |
+| `prompt`    | The task. Say where results go and what the report should contain. A batch task's prompt is only read by the planner and the owner.                                                                                                                                         |
+| `status`    | Written by the dispatcher; `pending` when missing.                                                                                                                                                                                                                          |
+| `report`    | Written by the dispatcher.                                                                                                                                                                                                                                                  |
 
 Statuses:
 
@@ -109,7 +150,29 @@ A task cut off before its worker handed in a report did not fail: its session en
 
 This holds for the usage limit, the owner's stop and a dead dispatcher, every time. A task closed at `minutes.stop` goes on once; if its continuation is closed at `minutes.stop` too, the task is too large and a replan (`interrupted`) follows, so the planner can split it. The planner is called only for a proposal, a failed task, answers to questions, a stuck backlog, and that case.
 
-`report` holds `summary`, `proposal`, an optional `note`, and when known `reason`, `minutes`, `turns`, `costUsd` (the API-equivalent cost the session reports).
+`report` holds `summary`, `proposal`, an optional `note`, and when known `reason`, `minutes`, `turns`, `costUsd` (the API-equivalent cost the session reports; for a batch task, the cost at batch prices) and `tokens` (`input`, `output`, `cacheRead`, `cacheWrite`; batch tasks).
+
+## Batch tasks
+
+A task with `model.plugin: claude-batch` sends a file of requests through the Anthropic [Message Batches API](https://platform.claude.com/docs/en/build-with-claude/batch-processing) at half price, waits for them, and writes the results to a file. It runs no session and holds no `claude-code` slot; it counts against `pool`, and against `limits.claude-batch` when that is set.
+
+```yaml
+- id: draft-ch1
+  title: Draft chapter 1 through the Message Batches API
+  model: { plugin: claude-batch, name: claude-opus-5-5 }
+  after: [prepare-ch1]
+  batch: { requests: work/ch1.requests.jsonl, results: work/ch1.results.jsonl }
+  prompt: Drafts of chapter 1; check-ch1 reads them.
+```
+
+- **Requests.** `batch.requests` is JSONL: one Message Batches request per line, exactly as the API takes it, `{"custom_id": "...", "params": {Messages API parameters}}`. An earlier task writes it. `model.name` fills in a request without `params.model`. Before anything is sent, every line is checked: JSON, a `custom_id` of 1 to 64 letters, digits, `_` or `-`, unique in the file, and a `params` object. A bad line fails the task and nothing is sent.
+- **Key.** From `ORDO_ANTHROPIC_KEY`, or the variable `settings.batch.keyEnv` names. Not `ANTHROPIC_API_KEY`: in the environment of Claude Code sessions that key would bill them to the API. `ORDO_ANTHROPIC_BASE_URL` overrides the host. `ordo check` reports a missing key. Without it a batch task fails before it sends anything.
+- **Sending.** The lines go out in file order, in batches of at most `batch.maxMB` megabytes and 100,000 requests. Each batch id goes into the live file (`batch.submitted`: `id`, `first` line, `count`, `at`) the moment the API returns it.
+- **Waiting.** The dispatcher looks at the batches right after sending, then after 1, 2, 4, … minutes, at most `batch.pollMinutes` apart. A connection error, a rate limit or a server error is tried again after a pause; any other error fails the task. The status shows the counts. After `batch.warnMinutes` the owner is notified once; the API ends every batch within 24 hours.
+- **Results.** When every batch has ended, the result lines of all of them are written to `batch.results` as the results endpoint returns them, `{"custom_id": ..., "result": {...}}` one per line, in no particular order, through a temporary file. Match them to requests by `custom_id`.
+- **Report.** `done` when at least one request succeeded, with the counts (`succeeded`, `errored`, `canceled`, `expired`) in the summary and a note when some did not succeed. `failed` when none did; then the planner is called with the counts. `tokens` adds up the usage of the succeeded results, and `costUsd` prices them at half the standard price of each result's model (a built-in table, or `batch.prices`). A model without a price leaves `costUsd` empty and the summary says so. `ordo status` shows batch tasks apart from session minutes.
+- **Stop, pause, restart.** Batches are never cancelled by the dispatcher. `ordo stop`, a crash or `replan-failed` leave the task `running` with its batch ids in the live file; the next start waits for the same batches and sends only the lines no recorded batch holds. A pause does not wait for batch tasks: they go on and finish while the dispatcher is paused. To give up a batch, cancel it in the Claude Console.
+- **After.** Ordo only moves the files. A later task with a session checks the results and acts on them; give it `after` the batch task.
 
 ## The worker's reply
 

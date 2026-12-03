@@ -4,12 +4,24 @@
 // started again continues from them. The owner may edit the order file while it runs; the
 // dispatcher reads it again before it starts a session.
 import { appendFileSync, mkdirSync, readdirSync, statfsSync, writeFileSync } from "node:fs";
-import { isAbsolute, join, relative } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import {
+  BATCH_DEFAULTS,
+  type BatchApi,
+  type BatchCounts,
+  type BatchJob,
+  type BatchOutcome,
+  batchReport,
+  countsText,
+  runBatchJob,
+} from "./batch.ts";
 import { type ControlRequest, type ControlResponse } from "./control.ts";
 import { type OrderPaths, acquireLock, orderPaths, readOrderText } from "./files.ts";
 import { type Log, silentLog } from "./logger.ts";
 import { type Notice, type NoticeKind, type Notifier } from "./notify.ts";
 import {
+  type BatchSettings,
+  CLAUDE_BATCH_PLUGIN,
   DeciderReply,
   DEFAULT_MIN_FREE_MB,
   DEFAULT_MINUTES,
@@ -26,7 +38,10 @@ import {
   answerQuestion,
   applyPlan,
   backlogBlockers,
+  claimsFit,
   formatOrder,
+  heldClaims,
+  isBatchTask,
   minutesOf,
   modelText,
   openQuestions,
@@ -39,6 +54,8 @@ import {
   recoverOrder,
   replySchema,
   runnableTasks,
+  type SubmittedBatch,
+  taskClaims,
   textHash,
   tickMinutes,
   updateTask,
@@ -134,6 +151,12 @@ export interface DispatcherOptions {
   paths?: OrderPaths;
   /** Free bytes on the file system of a directory. Defaults to `statfs`. */
   freeBytes?: (dir: string) => number;
+  /**
+   * The Message Batches API for `claude-batch` tasks, built from `settings.batch`. Throws
+   * {@link OrderError} when it cannot be had, such as when the key is not set. Without it the
+   * order may not use `claude-batch`.
+   */
+  batchApi?: (settings: BatchSettings | undefined) => BatchApi;
 }
 
 function statfsFree(dir: string): number {
@@ -171,6 +194,19 @@ interface MetaRun {
   questionIds: string[];
 }
 
+interface BatchRun {
+  task: Task;
+  job: BatchJob;
+  /** When its first batch was sent, or when it started sending. */
+  startedAt: number;
+  warnTimer: Timer;
+  settled: boolean;
+  /** The last counts, for the status. */
+  counts: BatchCounts | null;
+}
+
+type BatchEnd = { kind: "answer"; outcome: BatchOutcome } | { kind: "error"; error: unknown };
+
 type WorkerEnd =
   | { kind: "answer"; answer: SessionAnswer }
   | { kind: "error"; error: unknown }
@@ -207,6 +243,8 @@ export class Dispatcher {
   private readonly notices: Promise<void>[] = [];
 
   private readonly workers = new Map<string, WorkerRun>();
+  /** Batch tasks being sent or waited for; they hold no session. */
+  private readonly batches = new Map<string, BatchRun>();
   private meta: MetaRun | null = null;
   private mode: "running" | "pausing" | "paused" | "stopping" = "running";
   private modeSince = 0;
@@ -275,6 +313,10 @@ export class Dispatcher {
         this.order = recovered;
         this.save();
       }
+      // Batches sent by an earlier dispatcher are waited for; without the API they cannot be.
+      if (this.order.tasks.some((task) => task.status === "running" && isBatchTask(task))) {
+        this.batchApi();
+      }
     } catch (error: unknown) {
       this.release();
       throw error;
@@ -282,6 +324,9 @@ export class Dispatcher {
     this.modeSince = this.clock.now();
     this.log.info("dispatcher started", { order: this.paths.order, pool: this.pool });
     this.guard(() => {
+      for (const task of this.order.tasks) {
+        if (task.status === "running" && isBatchTask(task)) void this.startBatch(task, true);
+      }
       this.pump();
     });
   }
@@ -375,6 +420,7 @@ export class Dispatcher {
         this.order = afterInterrupt(this.order, run.task.id);
       }
       if (this.meta !== null) this.settleMeta(this.meta);
+      this.leaveBatches();
       this.save();
       this.finish({ reason: "stopped" });
     });
@@ -392,7 +438,7 @@ export class Dispatcher {
 
   status(): StatusReport {
     const now = this.clock.now();
-    const idle = this.workers.size === 0 && this.meta === null;
+    const idle = this.workers.size === 0 && this.meta === null && this.batches.size === 0;
     let mode: Mode = "running";
     let since: number | null = this.modeSince;
     if (this.mode === "stopping" || this.halted) mode = "stopping";
@@ -420,11 +466,22 @@ export class Dispatcher {
       since: since === null ? null : new Date(since).toISOString(),
       pool: this.pool,
       counts,
-      running: [...this.workers.values()].map((run) => ({
-        id: run.task.id,
-        title: run.task.title,
-        minutes: minutesSince(run.startedAt, now),
-      })),
+      running: [
+        ...[...this.workers.values()].map((run) => ({
+          id: run.task.id,
+          title: run.task.title,
+          minutes: minutesSince(run.startedAt, now),
+        })),
+        ...[...this.batches.values()].map((run) => ({
+          id: run.task.id,
+          title: run.task.title,
+          minutes: minutesSince(run.startedAt, now),
+          note:
+            run.counts === null
+              ? "message batch: sending"
+              : `message batch: ${countsText(run.counts)}`,
+        })),
+      ],
       replan: {
         queued: this.order.replan?.length ?? 0,
         runningMinutes:
@@ -499,42 +556,61 @@ export class Dispatcher {
     if (this.halted || this.mode === "stopping") return;
     this.refreshHead();
     this.notifyQuestions();
-    const idle = (): boolean => this.workers.size === 0 && this.meta === null;
+    // Batch tasks hold no session: a pause or a halt does not wait for them, and they go on
+    // after a restart.
+    const noSessions = (): boolean => this.workers.size === 0 && this.meta === null;
+    const idle = (): boolean => noSessions() && this.batches.size === 0;
     if (this.haltWhenIdle !== null) {
-      if (idle()) this.finish(this.haltWhenIdle);
+      if (noSessions()) {
+        this.leaveBatches();
+        this.finish(this.haltWhenIdle);
+      }
       return;
     }
     if (this.limitUntil !== null) return;
     // Every session start checks the free space first; without it nothing starts and the
     // dispatcher waits, so the run is neither done nor stuck.
+    // The planner and the decider hold their plugin too; they wait for a free one.
+    const fits = (names: readonly string[]): boolean =>
+      claimsFit(names, heldClaims(this.order), this.order.settings?.limits);
     if (this.meta === null) {
       if ((this.order.replan?.length ?? 0) > 0) {
-        if (!this.enoughDisk()) return;
-        this.startPlanner();
+        const spec = this.plannerSpec();
+        if (fits([spec.plugin])) {
+          if (!this.enoughDisk()) return;
+          this.startPlanner(spec);
+        }
       } else if (this.order.decider !== undefined) {
         const untried = openQuestions(this.order).filter((q) => !this.deciderTried.has(q.id));
-        if (untried.length > 0) {
+        if (untried.length > 0 && fits([this.order.decider.plugin])) {
           if (!this.enoughDisk()) return;
           this.startDecider(untried.map((q) => q.id));
         }
       }
     }
-    if (this.meta === null && this.mode === "running") {
+    // While a replan is owed, no task starts: the planner may change the backlog.
+    if (this.meta === null && this.mode === "running" && (this.order.replan?.length ?? 0) === 0) {
       for (const task of runnableTasks(this.order)) {
-        if (this.workers.size >= this.pool) break;
-        if (this.workers.has(task.id)) continue;
+        if (this.workers.size + this.batches.size >= this.pool) break;
+        if (!fits(taskClaims(task))) continue;
         if (!this.enoughDisk()) return;
-        this.startWorker(task);
+        if (isBatchTask(task)) {
+          // A batch task that cannot even begin has failed and owes a replan: start over.
+          if (!this.startBatch(task, false)) {
+            this.pump();
+            return;
+          }
+        } else this.startWorker(task);
       }
+    }
+    if (this.mode === "pausing" && noSessions()) {
+      this.mode = "paused";
+      this.modeSince = this.clock.now();
+      this.log.warn("paused");
     }
     if (!idle()) {
       this.waitingOwnerSince = null;
       return;
-    }
-    if (this.mode === "pausing") {
-      this.mode = "paused";
-      this.modeSince = this.clock.now();
-      this.log.warn("paused");
     }
     if (this.mode === "paused") return;
     const pending = pendingTasks(this.order);
@@ -730,6 +806,206 @@ export class Dispatcher {
     this.pump();
   }
 
+  private batchApi(): BatchApi {
+    const make = this.options.batchApi;
+    if (make === undefined) throw new OrderError(`no model plugin ${CLAUDE_BATCH_PLUGIN}`);
+    return make(this.order.settings?.batch);
+  }
+
+  /** A path of a batch task: relative to the order file, or absolute. */
+  private orderPath(path: string): string {
+    return resolve(dirname(this.paths.order), path);
+  }
+
+  /**
+   * Send a batch task's requests, or, with `resume`, go on with what an earlier dispatcher sent.
+   * The task holds no session: the dispatcher only looks at its batches now and then. Returns
+   * false when the task failed before it sent anything.
+   */
+  private startBatch(task: Task, resume: boolean): boolean {
+    const batch = task.batch;
+    if (batch === undefined) throw new OrderError(`task ${task.id} names no batch`);
+    let api: BatchApi;
+    try {
+      api = this.batchApi();
+    } catch (error: unknown) {
+      if (!(error instanceof OrderError) || resume) throw error;
+      // Nothing was sent: the task fails and the planner hears why.
+      this.order = updateTask(this.order, task.id, (item) => ({
+        ...item,
+        status: "failed",
+        report: { summary: error.message, proposal: "", minutes: 0 },
+      }));
+      this.order = withReplan(this.order, { reason: "failed", task: task.id, text: "" });
+      this.save();
+      this.log.error("batch task failed before it sent anything", {
+        task: task.id,
+        problem: error.message,
+      });
+      return false;
+    }
+    if (!resume) {
+      this.order = updateTask(this.order, task.id, (item) => {
+        const { report: _old, ...rest } = item;
+        return { ...rest, status: "running" };
+      });
+      this.save();
+    }
+    const submitted = batch.submitted ?? [];
+    const first = submitted[0];
+    const startedAt = first === undefined ? this.clock.now() : Date.parse(first.at);
+    const transcript = this.transcript("batch", task.id);
+    const requests = this.orderPath(batch.requests);
+    const results = this.orderPath(batch.results);
+    transcript(
+      `batch ${resume ? "resume" : "start"} task=${task.id} model=${task.model.name} requests=${requests} results=${results}`,
+    );
+    this.log.info(resume ? "batch task resumed" : "batch task started", {
+      task: task.id,
+      batches: submitted.map((item) => item.id),
+    });
+    const run: BatchRun = {
+      task,
+      startedAt,
+      settled: false,
+      counts: null,
+      warnTimer: { cancel: () => undefined },
+      job: runBatchJob({
+        api,
+        clock: this.clock,
+        requests,
+        results,
+        model: task.model.name,
+        submitted,
+        settings: this.order.settings?.batch,
+        onSubmitted: (entry) => {
+          this.recordSubmitted(task.id, entry);
+        },
+        onProgress: (counts) => {
+          run.counts = counts;
+        },
+        log: transcript,
+      }),
+    };
+    const warnMs = (this.order.settings?.batch?.warnMinutes ?? BATCH_DEFAULTS.warnMinutes) * 60_000;
+    run.warnTimer = this.clock.delay(Math.max(0, startedAt + warnMs - this.clock.now()), () => {
+      this.guard(() => {
+        if (run.settled) return;
+        const waited = Math.round((this.clock.now() - run.startedAt) / 60_000);
+        this.log.warn("a batch task is still waiting", { task: task.id, minutes: waited });
+        this.notify(
+          "batch",
+          `Task ${task.id} (${task.title}) has waited ${String(waited)} min for its message batches${run.counts === null ? "" : `: ${countsText(run.counts)}`}. The API ends a batch within 24 hours; the dispatcher goes on waiting.`,
+        );
+      });
+    });
+    this.batches.set(task.id, run);
+    run.job.finished.then(
+      (outcome) => {
+        this.guard(() => {
+          this.endBatch(run, { kind: "answer", outcome });
+        });
+      },
+      (error: unknown) => {
+        this.guard(() => {
+          this.endBatch(run, { kind: "error", error });
+        });
+      },
+    );
+    return true;
+  }
+
+  /**
+   * Write a created batch into the live file at once, so a restart waits for it instead of
+   * sending its requests again. Also after a stop: the batch exists and costs money.
+   */
+  private recordSubmitted(id: string, entry: SubmittedBatch): void {
+    const record = (): void => {
+      this.order = updateTask(this.order, id, (task) =>
+        task.batch === undefined
+          ? task
+          : {
+              ...task,
+              batch: { ...task.batch, submitted: [...(task.batch.submitted ?? []), entry] },
+            },
+      );
+      this.save();
+    };
+    if (!this.halted) {
+      this.guard(record);
+      return;
+    }
+    try {
+      record();
+    } catch (error: unknown) {
+      this.log.error("a batch sent while stopping is not in the live file", {
+        task: id,
+        batch: entry.id,
+        error: errorText(error),
+      });
+    }
+  }
+
+  private settleBatch(run: BatchRun): void {
+    run.settled = true;
+    run.warnTimer.cancel();
+    run.job.close();
+    this.batches.delete(run.task.id);
+  }
+
+  /** Stop looking at the batches; their tasks stay running and the next start waits for them. */
+  private leaveBatches(): void {
+    if (this.batches.size === 0) return;
+    const ids = [...this.batches.keys()];
+    for (const run of [...this.batches.values()]) this.settleBatch(run);
+    this.log.warn("batch tasks stay running; the next start goes on waiting for them", {
+      tasks: ids,
+    });
+  }
+
+  private endBatch(run: BatchRun, end: BatchEnd): void {
+    if (run.settled) return;
+    this.settleBatch(run);
+    const id = run.task.id;
+    const minutes = minutesSince(run.startedAt, this.clock.now());
+    let status: Task["status"];
+    let report: TaskReport;
+    if (end.kind === "answer") {
+      const results = this.order.tasks.find((task) => task.id === id)?.batch?.results ?? "";
+      const made = batchReport(end.outcome, results, minutes);
+      report = made.report;
+      status = made.done ? "done" : "failed";
+      if (!made.done) {
+        this.order = withReplan(this.order, {
+          reason: "failed",
+          task: id,
+          text: `No request of the batch succeeded: ${countsText(end.outcome.counts)}.`,
+        });
+      }
+    } else {
+      const sent =
+        this.order.tasks.find((task) => task.id === id)?.batch?.submitted?.map((item) => item.id) ??
+        [];
+      status = "failed";
+      report = {
+        summary: `${errorText(end.error)}${sent.length === 0 ? "" : ` (batches sent: ${sent.join(", ")})`}`,
+        proposal: "",
+        minutes,
+      };
+      this.order = withReplan(this.order, { reason: "failed", task: id, text: "" });
+    }
+    this.order = updateTask(this.order, id, (task) => ({ ...task, status, report }));
+    this.save();
+    this.log[status === "done" ? "info" : "warn"]("task finished", {
+      task: id,
+      status,
+      minutes: Math.round(minutes),
+      summary: report.summary,
+      costUsd: report.costUsd,
+    });
+    this.pump();
+  }
+
   /** The planner, or its fallback while the planner's plugin is limited. */
   private plannerSpec(): ModelSpec {
     if (this.fallbackUntil !== null && this.clock.now() < this.fallbackUntil) {
@@ -761,9 +1037,8 @@ export class Dispatcher {
     return true;
   }
 
-  private startPlanner(): void {
+  private startPlanner(spec: ModelSpec): void {
     const items = this.order.replan ?? [];
-    const spec = this.plannerSpec();
     const prompt = plannerPrompt({
       runAs: spec,
       order: this.order,
@@ -1073,6 +1348,7 @@ export class Dispatcher {
     this.diskTimer?.cancel();
     for (const run of [...this.workers.values()]) this.settleWorker(run);
     if (this.meta !== null) this.settleMeta(this.meta);
+    this.leaveBatches();
     const data = result.detail === undefined ? { reason: result.reason } : { ...result };
     if (result.reason === "done" || result.reason === "stopped")
       this.log.warn("dispatcher stopped", data);
@@ -1128,7 +1404,9 @@ export class Dispatcher {
 
   private missingPlugins(): string[] {
     return [...orderPlugins(this.order)].filter(
-      (plugin) => this.options.hosts[plugin] === undefined,
+      (plugin) =>
+        this.options.hosts[plugin] === undefined &&
+        !(plugin === CLAUDE_BATCH_PLUGIN && this.options.batchApi !== undefined),
     );
   }
 
@@ -1136,6 +1414,26 @@ export class Dispatcher {
     const host = this.options.hosts[plugin];
     if (host === undefined) throw new OrderError(`no model plugin ${plugin}`);
     return host;
+  }
+
+  /** A new transcript file in the sessions directory; returns its line writer. */
+  private transcript(role: SessionRole | "batch", name: string): (line: string) => void {
+    this.sessionSeq += 1;
+    const file = join(
+      this.paths.sessions,
+      `${String(this.sessionSeq).padStart(4, "0")}-${role}-${name.replace(/[^A-Za-z0-9._-]/g, "_")}.log`,
+    );
+    let broken = false;
+    this.log.debug("session transcript", { file });
+    return (line: string): void => {
+      if (broken) return;
+      try {
+        appendFileSync(file, `${new Date(this.clock.now()).toISOString()} ${redact(line)}\n`);
+      } catch (error: unknown) {
+        broken = true;
+        this.log.warn("session transcript is not written", { file, error: errorText(error) });
+      }
+    };
   }
 
   private request(
@@ -1146,23 +1444,8 @@ export class Dispatcher {
     prompt: string,
     schema: Record<string, unknown>,
   ): SessionRequest {
-    this.sessionSeq += 1;
-    const file = join(
-      this.paths.sessions,
-      `${String(this.sessionSeq).padStart(4, "0")}-${role}-${name.replace(/[^A-Za-z0-9._-]/g, "_")}.log`,
-    );
-    let broken = false;
-    const transcript = (line: string): void => {
-      if (broken) return;
-      try {
-        appendFileSync(file, `${new Date(this.clock.now()).toISOString()} ${redact(line)}\n`);
-      } catch (error: unknown) {
-        broken = true;
-        this.log.warn("session transcript is not written", { file, error: errorText(error) });
-      }
-    };
+    const transcript = this.transcript(role, name);
     for (const line of prompt.split("\n")) transcript(`prompt | ${line}`);
-    this.log.debug("session transcript", { file });
     return {
       role,
       model,

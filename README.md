@@ -7,8 +7,9 @@ It is not tied to code or git: reading scanned documents, translating a book, so
 ## How it works
 
 - **Order**: the context of the work, the models, the settings, the state, the tasks, and the owner's open questions. The owner writes it as one YAML file; on the first start the dispatcher splits it into the order file (title, context, models, settings: the owner may edit it while the dispatcher runs), the live file (state, backlog, questions: only the dispatcher writes it) and an archive with one file per task that ran.
-- **Dispatcher**: one background process per order (`ordo start`). It runs up to _pool_ tasks at a time, in file order, respecting `after` dependencies.
+- **Dispatcher**: one background process per order (`ordo start`). It runs up to _pool_ tasks at a time, in file order, respecting `after` dependencies and `settings.limits`: at most so many tasks of one model plugin (say two Claude Code sessions), or holding one named resource (say one task that works on images), at once.
 - **Worker**: a session that does one task. Its prompt holds the context, the state, its task, and the rest of the backlog by id and title only. It reports `outcome` (`done`, `failed` or `blocked`), a `summary`, a `proposal` for what to add, drop or split in the backlog, a `note` when the backlog stays as it is, `questions` for the owner when blocked, and a `statePatch`. A note does not call the planner.
+- **Batch task**: a task of the `claude-batch` plugin runs no session. It sends a JSONL file of requests through the Anthropic Message Batches API at half price, keeps the batch ids in the live file, waits, and writes the results to a file; a later task reads them.
 - **Replan**: when a worker proposes a change, fails, or the owner answers its questions, a _planner_ session patches the backlog (the tasks not started yet). It sees the tasks named in the reason in full, and the other tasks that ran as one line each, with the archive path where it may read them. It returns only the change: pending tasks to drop, add or replace, and the pending order when tasks are added or removed. It does not send the state or the tasks that stay. Tasks that ran are never changed. A plain success with no proposal goes straight to the next task. A patch that leaves a pending task waiting on a failed, blocked or interrupted task is rejected and the planner is asked again. If the file is already in that state, the dispatcher calls the planner before it stops.
 - **Time**: the dispatcher owns the clock. It tells the live session the minute every 10 minutes, writes reminders at minutes 30, 45 and 50, and closes it at 55. The planner gets 10 minutes. All of this is configurable. Orders should not set time limits of their own; `ordo check` warns when they do.
 - **Continuation**: a task cut off without a report (by the usage limit, the owner's stop, a dead dispatcher, or its time) did not fail. It goes on as a new task with the same prompt and model and a note that a previous session did part of it, without a replan. Only a continuation that runs out of time again goes to the planner.
@@ -19,7 +20,7 @@ It is not tied to code or git: reading scanned documents, translating a book, so
 
 ## Install
 
-Node.js 24 or later is required. The `claude-code` plugin needs a Claude Code login on the machine (`claude` signed in). The `openai` plugin needs `OPENAI_API_KEY`.
+Node.js 24 or later is required. The `claude-code` plugin needs a Claude Code login on the machine (`claude` signed in). The `openai` plugin needs `OPENAI_API_KEY`. The `claude-batch` plugin needs an Anthropic API key in `ORDO_ANTHROPIC_KEY` (or the variable `settings.batch.keyEnv` names), never in `ANTHROPIC_API_KEY`.
 
 ```bash
 git clone https://github.com/solvek/ordo.git
@@ -71,7 +72,7 @@ Notifiers are listed in the order under `settings.notify`. Built in:
 - `telegram`: needs `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` in the environment. Create a bot with @BotFather, send it a message, run `ordo notify-test <order>` to see your chat id.
 - `command`: runs a shell command with the text on stdin and `ORDO_NOTICE_KIND`, `ORDO_ORDER` in the environment.
 
-The owner is notified about questions, a finished order, a dispatcher that stopped on an error, a usage-limit wait longer than an hour, a weekly usage window above 90 %, too little free disk space (and when it is back), and a changed order file that is not valid.
+The owner is notified about questions, a finished order, a dispatcher that stopped on an error, a usage-limit wait longer than an hour, a weekly usage window above 90 %, too little free disk space (and when it is back), a batch task that waits longer than `settings.batch.warnMinutes` (3 hours), and a changed order file that is not valid.
 
 ## Files
 
@@ -84,7 +85,7 @@ and its runtime files in `work.ordo/`:
 
 - `lock`: the process id; a second dispatcher for the same order refuses to start.
 - `ordo.log`: the dispatcher log, JSON lines (pino). `ordo logs` prints it for people.
-- `sessions/NNNN-<role>-<task>.log`: one transcript per session: prompt, text, thinking, tool calls and results, usage. Key-shaped secrets are cut.
+- `sessions/NNNN-<role>-<task>.log`: one transcript per session: prompt, text, thinking, tool calls and results, usage. Key-shaped secrets are cut. A batch task gets `NNNN-batch-<task>.log`: the batches sent, each look, the results.
 - `stderr.log`: console output of a detached dispatcher.
 
 The control socket lives in `$XDG_RUNTIME_DIR/ordo/` (or the temp directory).
@@ -94,10 +95,10 @@ Console output shows warnings and errors only; `-v` or `ORDO_LOG_LEVEL=info` sho
 ## Be aware
 
 - **Permissions.** Sessions run without permission prompts, with the same access to files and commands as the user who started the dispatcher. Run Ordo only where that is acceptable. Tools that make no sense unattended (questions to the user, scheduling, background monitors) are disabled by default; see `settings.disallowedTools`.
-- **Billing.** By default `claude-code` sessions use the Claude Code login of the machine, and `ANTHROPIC_API_KEY` is not passed into them, so a key in the environment does not switch them to API billing. `--use-api-key` passes it. Check Anthropic's current terms for how unattended use counts against your plan.
+- **Billing.** By default `claude-code` sessions use the Claude Code login of the machine, and `ANTHROPIC_API_KEY` is not passed into them, so a key in the environment does not switch them to API billing. `--use-api-key` passes it. Check Anthropic's current terms for how unattended use counts against your plan. `claude-batch` tasks are billed to the API key in `ORDO_ANTHROPIC_KEY`, at batch prices; their `costUsd` is an estimate from a price table (`settings.batch.prices` overrides it), not the invoice.
 - **OpenAI.** The `openai` plugin calls the Responses API with `OPENAI_API_KEY` (`OPENAI_BASE_URL` overrides the host). A session has no tools: it only sees the messages and returns the schema, and the API is asked not to store the call. A short rate limit is retried; a quota, or a reset of a minute or more, is the usage limit. The API does not report a dollar cost, so those sessions leave `costUsd` empty. `effort` is sent as `reasoning.effort`.
-- **Memory.** On Linux a Claude Code session is a likelier target for the out-of-memory killer than the dispatcher. Several workers at once multiply the load; keep `pool` at 1 when tasks are heavy.
-- **Model plugins.** `claude-code` and `openai`. The `SessionHost` interface is the place for others.
+- **Memory.** On Linux a Claude Code session is a likelier target for the out-of-memory killer than the dispatcher. Several workers at once multiply the load: cap them with `settings.limits` (say `claude-code: 2`, and a resource such as `images: 1` for heavy tools) rather than keeping `pool` at 1. Batch tasks hold no session; while sending, the dispatcher holds one batch of requests (`settings.batch.maxMB`) in memory.
+- **Model plugins.** `claude-code`, `openai`, and `claude-batch` for batch tasks. The `SessionHost` interface is the place for others.
 
 ## Development
 
@@ -107,7 +108,7 @@ pnpm typecheck && pnpm lint && pnpm test
 pnpm ordo check examples/translate-book.yaml   # run the CLI from source
 ```
 
-Code layout: `src/order.ts` (file format and pure changes), `src/dispatcher.ts` (the loop), `src/prompts.ts` (texts sent to sessions), `src/claude.ts` (the Claude Code plugin), `src/openai.ts` (the OpenAI plugin), `src/notify.ts`, `src/control.ts` (socket), `src/cli.ts`. Tests use a scripted session host and a manual clock; they never call a model. Rules for contributors and coding agents: [AGENTS.md](AGENTS.md).
+Code layout: `src/order.ts` (file format and pure changes), `src/dispatcher.ts` (the loop), `src/prompts.ts` (texts sent to sessions), `src/claude.ts` (the Claude Code plugin), `src/openai.ts` (the OpenAI plugin), `src/batch.ts` (batch tasks), `src/notify.ts`, `src/control.ts` (socket), `src/cli.ts`. Tests use a scripted session host and a manual clock; they never call a model. Rules for contributors and coding agents: [AGENTS.md](AGENTS.md).
 
 ## License
 
