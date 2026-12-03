@@ -1,6 +1,6 @@
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   BatchApiError,
   type BatchApi,
@@ -386,6 +386,29 @@ describe("anthropicBatchApi", () => {
     const lines = [];
     for await (const line of api.results("msgbatch_1")) lines.push(line);
     expect(lines).toEqual([succeeded("a"), succeeded("b")]);
+  });
+
+  it("sends the key from the variable the order names and never ANTHROPIC_API_KEY", async () => {
+    const http = fakeFetch(() => new Response(batchJson("in_progress", null), json));
+    vi.stubGlobal("fetch", http.fetch);
+    try {
+      const env = {
+        PROJECT_KEY: "sk-named-key",
+        ORDO_ANTHROPIC_KEY: "sk-default-key",
+        ANTHROPIC_API_KEY: "sk-session-key",
+        ORDO_ANTHROPIC_BASE_URL: "https://api.test",
+      };
+      await batchApiFromEnv(env)({ keyEnv: "PROJECT_KEY" }).retrieve("msgbatch_1");
+      await batchApiFromEnv(env)(undefined).retrieve("msgbatch_1");
+    } finally {
+      vi.unstubAllGlobals();
+    }
+    const sent = http.calls.map((call) =>
+      [...call.headers.entries()].map(([name, value]) => `${name}=${value}`).join(" "),
+    );
+    expect(sent[0]).toContain("sk-named-key");
+    expect(sent[1]).toContain("sk-default-key");
+    expect(sent.join(" ")).not.toContain("sk-session-key");
   });
 
   it("tells an error that may pass from one that will not", async () => {
