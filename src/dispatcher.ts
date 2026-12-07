@@ -1476,12 +1476,18 @@ function minutesSince(start: number, now: number): number {
 function withUsage(
   base: { minutes: number },
   usage: SessionUsage | undefined,
-): { minutes: number; turns?: number; costUsd?: number } {
+): {
+  minutes: number;
+  turns?: number;
+  costUsd?: number;
+  tokens?: NonNullable<SessionUsage["tokens"]>;
+} {
   if (usage === undefined) return base;
   const cost = usage.costUsd;
   return {
     ...base,
     turns: usage.turns,
+    ...(usage.tokens === undefined ? {} : { tokens: usage.tokens }),
     ...(cost === undefined ? {} : { costUsd: Math.round(cost * 10_000) / 10_000 }),
   };
 }

@@ -11,6 +11,8 @@ export interface SessionUsage {
   /** Dollars, when the host reports a cost. */
   costUsd?: number;
   durationMs: number;
+  /** Tokens summed over the models of the session, when the host reports them. */
+  tokens?: { input: number; output: number; cacheRead: number; cacheWrite: number };
 }
 
 export interface SessionAnswer {

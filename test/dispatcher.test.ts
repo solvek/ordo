@@ -47,6 +47,7 @@ describe("dispatcher: the loop", () => {
       turns: 7,
       costUsd: 0.12345,
       durationMs: 1000,
+      tokens: { input: 10, output: 20, cacheRead: 300, cacheWrite: 40 },
     });
     await flush();
     expect(statuses(file)).toEqual(["ch1:done", "ch2:running"]);
@@ -60,6 +61,7 @@ describe("dispatcher: the loop", () => {
       summary: "Chapter 1.",
       turns: 7,
       costUsd: 0.1235,
+      tokens: { input: 10, output: 20, cacheRead: 300, cacheWrite: 40 },
     });
     expect(h.notifier.notices.map((notice) => notice.kind)).toEqual(["done"]);
     expect(existsSync(orderPaths(file).lock)).toBe(false);

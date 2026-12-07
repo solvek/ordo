@@ -18,6 +18,7 @@ import {
   type RunningSession,
   type SendPriority,
   type SessionAnswer,
+  type SessionUsage,
   type SessionHost,
 } from "./session.ts";
 import { contentLines, prefixed } from "./transcript.ts";
@@ -208,6 +209,19 @@ function spawnSession(
   return child;
 }
 
+function tokensOf(
+  modelUsage: Extract<SDKResultMessage, { subtype: "success" }>["modelUsage"],
+): NonNullable<SessionUsage["tokens"]> {
+  const total = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+  for (const usage of Object.values(modelUsage)) {
+    total.input += usage.inputTokens;
+    total.output += usage.outputTokens;
+    total.cacheRead += usage.cacheReadInputTokens;
+    total.cacheWrite += usage.cacheCreationInputTokens;
+  }
+  return total;
+}
+
 function answerOf(message: Extract<SDKResultMessage, { subtype: "success" }>): SessionAnswer {
   return {
     text: message.result,
@@ -216,6 +230,7 @@ function answerOf(message: Extract<SDKResultMessage, { subtype: "success" }>): S
       turns: message.num_turns,
       costUsd: message.total_cost_usd,
       durationMs: message.duration_ms,
+      tokens: tokensOf(message.modelUsage),
     },
   };
 }
