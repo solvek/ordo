@@ -292,6 +292,8 @@ describe("antigravity: permissions", () => {
           "command(pnpm tsx)",
           "write_file(out)",
           "write_file(/var/tmp/x)",
+          "read_file(docs)",
+          "read_file(/opt/recipes)",
         ],
       }),
     ).toEqual({
@@ -302,6 +304,8 @@ describe("antigravity: permissions", () => {
           "command(pnpm tsx)",
           "write_file(/work/out)",
           "write_file(/var/tmp/x)",
+          "read_file(/work/docs)",
+          "read_file(/opt/recipes)",
         ],
       },
     });
@@ -332,17 +336,18 @@ describe("antigravity: permissions", () => {
     });
   });
 
-  it("accepts command and write_file rules in the order", () => {
+  it("accepts command, write_file and read_file rules in the order", () => {
     const order = parseOrder(
       orderText(
         task("ch1"),
-        "settings:\n  antigravity: { allow: ['command(magick)', 'command(git commit)', 'write_file(/var/tmp/out)'] }\n",
+        "settings:\n  antigravity: { allow: ['command(magick)', 'command(git commit)', 'write_file(/var/tmp/out)', 'read_file(/opt/recipes)'] }\n",
       ),
     );
     expect(order.settings?.antigravity?.allow).toEqual([
       "command(magick)",
       "command(git commit)",
       "write_file(/var/tmp/out)",
+      "read_file(/opt/recipes)",
     ]);
   });
 
@@ -352,6 +357,7 @@ describe("antigravity: permissions", () => {
     "write_file(/)",
     "command(git *)",
     "read_file(*)",
+    "read_file(/)",
     "mcp(*)",
     "allow(*)",
     "command()",

@@ -109,9 +109,14 @@ export function agySettings(
 ): { permissions: { allow: string[] } } {
   const rules = [`write_file(${cwd})`];
   for (const rule of settings?.allow ?? []) {
-    const match = /^write_file\((.+)\)$/.exec(rule);
-    const dir = match?.[1]?.trim();
-    rules.push(dir === undefined || isAbsolute(dir) ? rule : `write_file(${resolve(cwd, dir)})`);
+    const match = /^(write_file|read_file)\((.+)\)$/.exec(rule);
+    const kind = match?.[1];
+    const dir = match?.[2]?.trim();
+    rules.push(
+      kind === undefined || dir === undefined || isAbsolute(dir)
+        ? rule
+        : `${kind}(${resolve(cwd, dir)})`,
+    );
   }
   return { permissions: { allow: [...new Set(rules)] } };
 }

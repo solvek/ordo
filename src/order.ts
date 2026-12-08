@@ -109,14 +109,15 @@ const BROAD_RULE_ARGUMENTS = new Set(["*", "/", ".", "./", "~", "~/"]);
 
 /**
  * One Antigravity permission rule: `command(<prefix>)` lets the session run the commands that
- * start with the prefix, `write_file(<dir>)` lets it write inside the directory. Wildcards and
- * rules as broad as one are refused.
+ * start with the prefix, `write_file(<dir>)` lets it write inside the directory, `read_file(<dir>)`
+ * lets it read inside a directory outside the session's own. Wildcards and rules as broad as one
+ * are refused.
  */
 const AntigravityRule = z
   .string()
   .regex(
-    /^(command|write_file)\([^()]+\)$/,
-    "use command(<command prefix>) or write_file(<directory>)",
+    /^(command|write_file|read_file)\([^()]+\)$/,
+    "use command(<command prefix>), write_file(<directory>) or read_file(<directory>)",
   )
   .refine(
     (rule) => {
@@ -130,7 +131,7 @@ const AntigravityRule = z
 const AntigravitySettings = z.strictObject({
   /**
    * Permission rules on top of `write_file(<the session's directory>)`, which every session
-   * has. Reading files needs no rule.
+   * has. Reading inside the session's directory needs no rule; elsewhere, `read_file(<dir>)`.
    */
   allow: z.array(AntigravityRule).optional(),
 });
