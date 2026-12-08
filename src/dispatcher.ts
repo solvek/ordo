@@ -1449,7 +1449,9 @@ export class Dispatcher {
   ): SessionRequest {
     const transcript = this.transcript(role, name);
     for (const line of prompt.split("\n")) transcript(`prompt | ${line}`);
+    const antigravity = this.order.settings?.antigravity;
     return {
+      ...(antigravity === undefined ? {} : { antigravity }),
       role,
       model,
       effort,

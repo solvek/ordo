@@ -63,9 +63,9 @@ The context and the state go into every prompt. Keep them short; put bulky data 
 
 Every task, the planner and the decider name their model as `{plugin, name, effort}`:
 
-- `plugin`: the model plugin. `claude-code` is a Claude Code session through the Agent SDK, with its tools. `openai` is the OpenAI Responses API, with no tools: the session only sees the messages and returns the schema. It needs `OPENAI_API_KEY` in the environment (`OPENAI_BASE_URL` overrides the host). `claude-batch` runs no session: see [Batch tasks](#batch-tasks). The planner, its fallback and the decider cannot use it.
-- `name`: the model name the plugin understands, such as `claude-sonnet-5-5` or the id the OpenAI API lists.
-- `effort`: optional, `low`, `medium`, `high`, `xhigh` or `max`. For `openai` this is sent as `reasoning.effort`.
+- `plugin`: the model plugin. `claude-code` is a Claude Code session through the Agent SDK, with its tools. `openai` is the OpenAI Responses API, with no tools: the session only sees the messages and returns the schema. It needs `OPENAI_API_KEY` in the environment (`OPENAI_BASE_URL` overrides the host). `antigravity` is one run of the Google Antigravity CLI (`agy`), with its tools and only the permissions the order gives: see [Antigravity](#antigravity). `claude-batch` runs no session: see [Batch tasks](#batch-tasks). The planner, its fallback and the decider cannot use it.
+- `name`: the model name the plugin understands, such as `claude-sonnet-5-5`, the id the OpenAI API lists, or a name `agy models` lists.
+- `effort`: optional, `low`, `medium`, `high`, `xhigh` or `max`. For `openai` this is sent as `reasoning.effort`. For `antigravity` it becomes part of the model name, as `agy` names its models: `{name: gemini-4-neon, effort: high}` runs `gemini-4-neon-high`. A name that already ends with an effort (`gemini-4-neon-high`) is used as it is, and so is a name without `effort`; leave `effort` out for a model `agy models` lists without one.
 
 When the planner's plugin hits its usage limit with no reset time, or a reset further off than `minutes.limitRetry`, the dispatcher does not wait: for `minutes.limitRetry` minutes the planner runs as `plannerFallback`, and then the planner is tried again. Without `plannerFallback` the fallback is the `claude-code` model the order's tasks use most. A fallback on the planner's own plugin would hit the same limit, so then the dispatcher waits as before.
 
@@ -93,6 +93,7 @@ The planner names the model of each task it adds. Its prompt lists the models th
 | `batch.pollMinutes`  | 10                   | The longest pause between two looks at a batch.                                                                                                                                                                                                                                          |
 | `batch.maxMB`        | 100                  | Requests go out in batches of at most this many megabytes (the API takes 256).                                                                                                                                                                                                           |
 | `batch.prices`       | built in             | Standard prices by model, dollars per million tokens: `{input, output, cacheRead?, cacheWrite?}`. Adds models to the built-in table or overrides it. A batch costs half.                                                                                                                 |
+| `antigravity.allow`  | none                 | Permission rules of `antigravity` sessions besides writing in the session's directory. See [Antigravity](#antigravity).                                                                                                                                                                  |
 
 `remind < wrap < finish < stop` is required. The dispatcher owns time: the worker is told not to read the clock or judge time by its number of turns, and it stops for time only when one of these reminders arrives. So do not set time limits in the context or in a task ("no more than 45 minutes", "after minute 40 start nothing new"): a worker told so guesses the time and hands in early. Say what to finish when a reminder arrives instead. `ordo check` warns about a number with a unit of time (English or Ukrainian) in the context or an open task, and about a state larger than 10 KB. The default `disallowedTools` are `AskUserQuestion`, `EnterPlanMode`, `ExitPlanMode`, `CronCreate`, `CronDelete`, `CronList`, `ScheduleWakeup`, `RemoteTrigger`, `PushNotification`, `Monitor`, `EnterWorktree`, `ExitWorktree`.
 
@@ -119,6 +120,28 @@ tasks:
 - A runnable task whose plugin or resource is used up waits; tasks after it in the backlog start meanwhile, if what they hold is free. `pool` still applies to all tasks together, batch tasks included.
 - A pending or running task may list only names that `limits` has; anything else is refused as a typo. The planner sees the limits and gives the tasks it adds `resources`.
 - An order without `limits` and `resources` runs as before.
+
+## Antigravity
+
+A session of the `antigravity` plugin is one run of the Google Antigravity CLI, `agy`, in the directory where `ordo start` ran. `agy` must be on `PATH` and signed in; `ordo check` reports one it cannot find.
+
+```yaml
+planner: { plugin: claude-code, name: claude-opus-5-5, effort: medium }
+settings:
+  limits: { antigravity: 1 }
+  antigravity:
+    allow: [command(magick), command(node), "command(pnpm tsx)", write_file(/var/tmp/work)]
+tasks:
+  - id: crop-ch1
+    title: Crop the scans of chapter 1
+    model: { plugin: antigravity, name: gemini-4-neon, effort: high }
+    prompt: Crop the scans in scans/ch1 and write them to work/ch1.
+```
+
+- **Permissions.** `agy` runs headless and cannot ask, so a tool that needs a permission the session does not have is denied. Ordo never passes `--dangerously-skip-permissions`. Every session may write inside its own directory (`write_file(<directory>)`); reading files needs no rule. `settings.antigravity.allow` adds rules: `command(<prefix>)` runs the commands that start with the prefix (`command(git commit)`), `write_file(<directory>)` writes inside the directory, relative to the session's directory or absolute. Wildcards and rules as broad as one (`command(*)`, `write_file(/)`) are refused, and so is any other kind of rule. A run that ends without an answer because a tool was denied is a failed session; the error names what was denied. A run that answers in spite of a denial counts, and the transcript lists the denials.
+- **Reminders.** A running `agy` turn takes no message, so the time reminders do not reach the session; the transcript records each one as dropped. At `minutes.stop` the session is closed as any other: `agy` and the commands it started get SIGTERM, then SIGKILL a few seconds later. Give an `antigravity` task work that fits in `minutes.stop`.
+- **Usage limit.** Before each session the dispatcher reads `agy usage` and reports the weekly and five-hour windows of the model's pool (Gemini models, or Claude and GPT models) as `seven_day_gemini`, `five_hour_gemini`, `seven_day_claude_gpt`, `five_hour_claude_gpt`; the weekly one is notified above 90 % as for Claude. A run that fails is read against `agy usage` again: a window of its pool with nothing left is the usage limit, until that window resets. Without one, an error that speaks of a quota, a rate limit, `RESOURCE_EXHAUSTED` or 429 is the usage limit with no known reset.
+- **Other settings.** `disallowedTools` has no counterpart in `agy` and is ignored (the transcript says so). `niceness` applies. A session reports turns, minutes and tokens; there is no `costUsd`, as the plan is a subscription.
 
 ## Tasks
 

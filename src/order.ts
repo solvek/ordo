@@ -104,6 +104,38 @@ const BatchSettings = z.strictObject({
 export type BatchSettings = z.infer<typeof BatchSettings>;
 export type NotifierConfig = z.infer<typeof NotifierConfig>;
 
+/** Arguments that would allow everything of a kind: `*`, the root, the home directory. */
+const BROAD_RULE_ARGUMENTS = new Set(["*", "/", ".", "./", "~", "~/"]);
+
+/**
+ * One Antigravity permission rule: `command(<prefix>)` lets the session run the commands that
+ * start with the prefix, `write_file(<dir>)` lets it write inside the directory. Wildcards and
+ * rules as broad as one are refused.
+ */
+const AntigravityRule = z
+  .string()
+  .regex(
+    /^(command|write_file)\([^()]+\)$/,
+    "use command(<command prefix>) or write_file(<directory>)",
+  )
+  .refine(
+    (rule) => {
+      const argument = rule.slice(rule.indexOf("(") + 1, -1).trim();
+      return argument !== "" && !argument.includes("*") && !BROAD_RULE_ARGUMENTS.has(argument);
+    },
+    { message: "name a command prefix or a directory; wildcards such as command(*) are refused" },
+  );
+
+/** Settings only the antigravity plugin reads. */
+const AntigravitySettings = z.strictObject({
+  /**
+   * Permission rules on top of `write_file(<the session's directory>)`, which every session
+   * has. Reading files needs no rule.
+   */
+  allow: z.array(AntigravityRule).optional(),
+});
+export type AntigravitySettings = z.infer<typeof AntigravitySettings>;
+
 const SettingsFile = z.strictObject({
   pool: z.number().int().min(1).optional(),
   /** Free megabytes needed where session transcripts are written; 0 turns the check off. */
@@ -123,6 +155,7 @@ const SettingsFile = z.strictObject({
    */
   limits: z.record(LimitName, z.number().int().min(1)).optional(),
   batch: BatchSettings.optional(),
+  antigravity: AntigravitySettings.optional(),
 });
 export type SettingsFile = z.infer<typeof SettingsFile>;
 

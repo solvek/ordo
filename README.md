@@ -20,7 +20,7 @@ It is not tied to code or git: reading scanned documents, translating a book, so
 
 ## Install
 
-Node.js 24 or later is required. The `claude-code` plugin needs a Claude Code login on the machine (`claude` signed in). The `openai` plugin needs `OPENAI_API_KEY`. The `claude-batch` plugin needs an Anthropic API key in `ORDO_ANTHROPIC_KEY` (or the variable `settings.batch.keyEnv` names), never in `ANTHROPIC_API_KEY`.
+Node.js 24 or later is required. The `claude-code` plugin needs a Claude Code login on the machine (`claude` signed in). The `openai` plugin needs `OPENAI_API_KEY`. The `antigravity` plugin needs the Google Antigravity CLI (`agy`) on `PATH`, signed in. The `claude-batch` plugin needs an Anthropic API key in `ORDO_ANTHROPIC_KEY` (or the variable `settings.batch.keyEnv` names), never in `ANTHROPIC_API_KEY`.
 
 ```bash
 git clone https://github.com/solvek/ordo.git
@@ -94,11 +94,12 @@ Console output shows warnings and errors only; `-v` or `ORDO_LOG_LEVEL=info` sho
 
 ## Be aware
 
-- **Permissions.** Sessions run without permission prompts, with the same access to files and commands as the user who started the dispatcher. Run Ordo only where that is acceptable. Tools that make no sense unattended (questions to the user, scheduling, background monitors) are disabled by default; see `settings.disallowedTools`.
+- **Permissions.** `claude-code` sessions run without permission prompts, with the same access to files and commands as the user who started the dispatcher. Run Ordo only where that is acceptable. Tools that make no sense unattended (questions to the user, scheduling, background monitors) are disabled by default; see `settings.disallowedTools`.
 - **Billing.** By default `claude-code` sessions use the Claude Code login of the machine, and `ANTHROPIC_API_KEY` is not passed into them, so a key in the environment does not switch them to API billing. `--use-api-key` passes it. Check Anthropic's current terms for how unattended use counts against your plan. `claude-batch` tasks are billed to the API key in `ORDO_ANTHROPIC_KEY`, at batch prices; their `costUsd` is an estimate from a price table (`settings.batch.prices` overrides it), not the invoice.
 - **OpenAI.** The `openai` plugin calls the Responses API with `OPENAI_API_KEY` (`OPENAI_BASE_URL` overrides the host). A session has no tools: it only sees the messages and returns the schema, and the API is asked not to store the call. A short rate limit is retried; a quota, or a reset of a minute or more, is the usage limit. The API does not report a dollar cost, so those sessions leave `costUsd` empty. `effort` is sent as `reasoning.effort`.
+- **Antigravity.** An `antigravity` session runs `agy` with its tools, but with only the permissions the order gives in `settings.antigravity.allow` on top of writing in the session's directory; it is never started with `--dangerously-skip-permissions`. A tool it may not use is denied, and a run that ends without an answer for that reason fails with the denials named. A running `agy` turn takes no message, so time reminders do not reach it; it is closed at `minutes.stop` like any session. The usage limit is read from `agy usage`. See [docs/order-file.md](docs/order-file.md#antigravity).
 - **Memory.** On Linux a Claude Code session is a likelier target for the out-of-memory killer than the dispatcher. Several workers at once multiply the load: cap them with `settings.limits` (say `claude-code: 2`, and a resource such as `images: 1` for heavy tools) rather than keeping `pool` at 1. Batch tasks hold no session; while sending, the dispatcher holds one batch of requests (`settings.batch.maxMB`) in memory.
-- **Model plugins.** `claude-code`, `openai`, and `claude-batch` for batch tasks. The `SessionHost` interface is the place for others.
+- **Model plugins.** `claude-code`, `openai`, `antigravity`, and `claude-batch` for batch tasks. The `SessionHost` interface is the place for others.
 
 ## Development
 
@@ -108,7 +109,7 @@ pnpm typecheck && pnpm lint && pnpm test
 pnpm ordo check examples/translate-book.yaml   # run the CLI from source
 ```
 
-Code layout: `src/order.ts` (file format and pure changes), `src/dispatcher.ts` (the loop), `src/prompts.ts` (texts sent to sessions), `src/claude.ts` (the Claude Code plugin), `src/openai.ts` (the OpenAI plugin), `src/batch.ts` (batch tasks), `src/notify.ts`, `src/control.ts` (socket), `src/cli.ts`. Tests use a scripted session host and a manual clock; they never call a model. Rules for contributors and coding agents: [AGENTS.md](AGENTS.md).
+Code layout: `src/order.ts` (file format and pure changes), `src/dispatcher.ts` (the loop), `src/prompts.ts` (texts sent to sessions), `src/claude.ts` (the Claude Code plugin), `src/openai.ts` (the OpenAI plugin), `src/antigravity.ts` (the Antigravity plugin), `src/child.ts` (priority and stopping of session processes), `src/batch.ts` (batch tasks), `src/notify.ts`, `src/control.ts` (socket), `src/cli.ts`. Tests use a scripted session host and a manual clock; they never call a model. Rules for contributors and coding agents: [AGENTS.md](AGENTS.md).
 
 ## License
 

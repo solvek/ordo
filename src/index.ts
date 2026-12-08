@@ -10,6 +10,15 @@ export {
   batchApiFromEnv,
   batchEnvProblems,
 } from "./batch.ts";
+export {
+  ANTIGRAVITY_PLUGIN,
+  type AgyChild,
+  type AgySpawn,
+  type AntigravityHostOptions,
+  agyModel,
+  antigravityEnvProblems,
+  antigravityHost,
+} from "./antigravity.ts";
 export { claudeHost, type ClaudeHostOptions } from "./claude.ts";
 export {
   openaiEnvProblems,

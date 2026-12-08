@@ -3,8 +3,6 @@
 // middle of a task.
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { writeFileSync } from "node:fs";
-import { setPriority } from "node:os";
 import {
   query,
   type SDKMessage,
@@ -13,6 +11,7 @@ import {
   type SpawnOptions,
   type SpawnedProcess,
 } from "@anthropic-ai/claude-agent-sdk";
+import { adjustSessionProcess } from "./child.ts";
 import { type LimitSignal, limitWatch } from "./limit.ts";
 import {
   type RunningSession,
@@ -32,12 +31,6 @@ export interface ClaudeHostOptions {
   /** Environment the sessions start from. Defaults to `process.env`. */
   env?: NodeJS.ProcessEnv;
 }
-
-/**
- * Linux: how much more likely the kernel should pick a session over the dispatcher when memory
- * runs out. A session that dies is reported as failed; a dispatcher that dies stops the order.
- */
-const SESSION_OOM_SCORE = 500;
 
 export function claudeHost(options: ClaudeHostOptions = {}): SessionHost {
   const baseEnv = options.env ?? process.env;
@@ -189,23 +182,7 @@ function spawnSession(
   child.stderr.on("data", (data: string) => {
     for (const line of prefixed("stderr", data.trimEnd())) log(line);
   });
-  if (process.platform === "linux" && child.pid !== undefined) {
-    try {
-      writeFileSync(`/proc/${String(child.pid)}/oom_score_adj`, String(SESSION_OOM_SCORE));
-    } catch {
-      // Not fatal: the session only loses its place in the OOM queue.
-    }
-  }
-  if (child.pid !== undefined && niceness !== 0) {
-    // Everything the session starts later (its shell, the tools it runs) inherits the priority.
-    try {
-      setPriority(child.pid, niceness);
-    } catch (error) {
-      log(
-        `niceness ${String(niceness)} not applied: ${error instanceof Error ? error.message : "unknown error"}`,
-      );
-    }
-  }
+  adjustSessionProcess(child.pid, niceness, log);
   return child;
 }
 

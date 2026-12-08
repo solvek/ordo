@@ -1,6 +1,6 @@
 // A session the dispatcher keeps open and writes into. A model plugin is a SessionHost;
 // tests use their own. Sending after close does nothing.
-import { type EffortName } from "./order.ts";
+import { type AntigravitySettings, type EffortName } from "./order.ts";
 
 export type SendPriority = "now" | "next";
 
@@ -65,6 +65,8 @@ export interface SessionRequest {
   transcript: (line: string) => void;
   /** Usage windows the host learns about while the session runs. */
   onUsage?: (window: UsageWindow) => void;
+  /** The order's `settings.antigravity`; only the antigravity plugin reads it. */
+  antigravity?: AntigravitySettings;
 }
 
 export interface SessionHost {

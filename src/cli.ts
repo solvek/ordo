@@ -5,6 +5,7 @@ import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, openSync, readFileSync, statSync } from "node:fs";
 import { resolve } from "node:path";
 import { parseArgs } from "node:util";
+import { ANTIGRAVITY_PLUGIN, antigravityEnvProblems, antigravityHost } from "./antigravity.ts";
 import { batchApiFromEnv, batchEnvProblems } from "./batch.ts";
 import { claudeHost } from "./claude.ts";
 import { openaiEnvProblems, openaiHost } from "./openai.ts";
@@ -46,13 +47,14 @@ when exactly one dispatcher is running: the command uses that order. With none o
 several running, name the file. start and run always take it.
 
 Environment: ORDO_POOL, ORDO_LOG_LEVEL (console, default warn), ORDO_FILE_LOG_LEVEL
-(default info), OPENAI_API_KEY when an order uses the openai plugin,
+(default info), OPENAI_API_KEY when an order uses the openai plugin, agy on PATH
+when it uses antigravity,
 ORDO_ANTHROPIC_KEY (or settings.batch.keyEnv) when it uses claude-batch, and what
 the notifiers of the order need. A .env file in the current directory is read first.`;
 
 const CLAUDE_PLUGIN = "claude-code";
 const OPENAI_PLUGIN = "openai";
-const KNOWN_PLUGINS = [CLAUDE_PLUGIN, OPENAI_PLUGIN, CLAUDE_BATCH_PLUGIN];
+const KNOWN_PLUGINS = [CLAUDE_PLUGIN, OPENAI_PLUGIN, ANTIGRAVITY_PLUGIN, CLAUDE_BATCH_PLUGIN];
 
 async function main(argv: string[]): Promise<number> {
   const { values, positionals } = parseArgs({
@@ -377,6 +379,7 @@ function hostsOf(useApiKey: boolean): Record<string, SessionHost> {
   return {
     [CLAUDE_PLUGIN]: claudeHost({ useApiKey }),
     [OPENAI_PLUGIN]: openaiHost({ env: process.env }),
+    [ANTIGRAVITY_PLUGIN]: antigravityHost({ env: process.env }),
   };
 }
 
@@ -391,6 +394,7 @@ async function check(file: string): Promise<number> {
     }
   }
   if (plugins.has(OPENAI_PLUGIN)) problems.push(...openaiEnvProblems(process.env));
+  if (plugins.has(ANTIGRAVITY_PLUGIN)) problems.push(...antigravityEnvProblems(process.env));
   if (plugins.has(CLAUDE_BATCH_PLUGIN)) {
     problems.push(...batchEnvProblems(process.env, order.settings?.batch));
   }
